@@ -372,20 +372,36 @@ class WhatsAppMessage(Document):
         """Resolve an attach/sample path into a public URL Interakt can fetch.
 
         Interakt's servers download the media themselves — the URL must be
-        reachable without auth. /private/files/ paths are rejected here so the
-        failure is obvious instead of an opaque downstream 400. Also
-        normalizes the join so we never emit `site.com//files/x.png`.
+        reachable without auth. /private/files/ paths are copied to a public
+        File doc (the original stays private) so sends don't die on an
+        opaque downstream 400. Also normalizes the join so we never emit
+        `site.com//files/x.png`.
         """
         if not path:
             return None
         if path.startswith("http"):
             return path
         if path.lstrip("/").startswith("private/files/"):
-            frappe.throw(_(
-                "Media file '{0}' is private — Interakt cannot fetch it. "
-                "Re-upload it as a public file."
-            ).format(path))
+            path = self._interakt_public_copy(path)
         return f"{frappe.utils.get_url().rstrip('/')}/{path.lstrip('/')}"
+
+    def _interakt_public_copy(self, path):
+        """Copy a private file to a public File doc and return its file_url.
+
+        Reuses the public copy when one already exists at the same name so
+        retries don't pile up duplicate File rows.
+        """
+        file_doc = frappe.get_doc("File", {"file_url": path})
+        public_url = "/files/" + file_doc.file_name
+        if frappe.db.exists("File", {"file_url": public_url}):
+            return public_url
+        new_file = frappe.get_doc({
+            "doctype": "File",
+            "file_name": file_doc.file_name,
+            "content": file_doc.get_content(),
+            "is_private": 0,
+        }).insert(ignore_permissions=True)
+        return new_file.file_url
 
     def _interakt_payload(self, data):
         """Translate the Meta-shaped payload built upstream into Interakt's
