@@ -78,10 +78,13 @@ class WhatsAppMessage(Document):
             return
 
         if self.message_type != "Template":
-            if self.attach and not self.attach.startswith("http"):
-                link = frappe.utils.get_url() + "/" + self.attach
-            else:
-                link = self.attach
+            link = None
+            if self.content_type in ("document", "image", "video", "audio"):
+                link = self._interakt_media_url(self.attach)
+                if not link:
+                    frappe.throw(
+                        _("Attach a media file to send a {0} message").format(self.content_type)
+                    )
 
             data = {
                 "messaging_product": "whatsapp",
@@ -245,50 +248,22 @@ class WhatsAppMessage(Document):
             "parameters": parameters,
         })
 
-        if template.header_type:
-            if self.attach:
-                if self.attach.startswith("http"):
-                    url = f'{self.attach}'
-                else:
-                    url = f'{frappe.utils.get_url()}{self.attach}'
-                if template.header_type == 'IMAGE':
-                    data['template']['components'].append({
-                        "type": "header",
-                        "parameters": [{
-                            "type": "image",
-                            "image": {
-                                "link": url
-                            }
-                        }]
-                    })
+        if template.header_type in ("IMAGE", "VIDEO", "DOCUMENT"):
+            media_url = self._interakt_media_url(self.attach or template.sample)
+            if not media_url:
+                frappe.throw(_(
+                    "Template '{0}' has a {1} header but no media URL — set Attach on the "
+                    "message or Sample on the template, as a public file."
+                ).format(self.template, template.header_type))
 
-                elif template.header_type == 'DOCUMENT':
-                    data['template']['components'].append({
-                        "type": "header",
-                        "parameters": [{
-                            "type": "document",
-                            "document": {
-                                "link": url,
-                                "filename": "document.pdf"  # should be configurable
-                            }
-                        }]
-                    })
-
-            elif template.sample:
-                if template.header_type == 'IMAGE':
-                    if template.sample.startswith("http"):
-                        url = f'{template.sample}'
-                    else:
-                        url = f'{frappe.utils.get_url()}{template.sample}'
-                    data['template']['components'].append({
-                        "type": "header",
-                        "parameters": [{
-                            "type": "image",
-                            "image": {
-                                "link": url
-                            }
-                        }]
-                    })
+            media_key = template.header_type.lower()
+            header_param = {"type": media_key, media_key: {"link": media_url}}
+            if template.header_type == 'DOCUMENT':
+                header_param[media_key]["filename"] = "document.pdf"  # should be configurable
+            data['template']['components'].append({
+                "type": "header",
+                "parameters": [header_param]
+            })
 
         # We check this before standard buttons because MPM is an interactive action
         has_mpm = False
@@ -393,6 +368,25 @@ class WhatsAppMessage(Document):
 
             frappe.throw(msg=error_message, title=res.get("error_user_title", "Error"))
 
+    def _interakt_media_url(self, path):
+        """Resolve an attach/sample path into a public URL Interakt can fetch.
+
+        Interakt's servers download the media themselves — the URL must be
+        reachable without auth. /private/files/ paths are rejected here so the
+        failure is obvious instead of an opaque downstream 400. Also
+        normalizes the join so we never emit `site.com//files/x.png`.
+        """
+        if not path:
+            return None
+        if path.startswith("http"):
+            return path
+        if path.lstrip("/").startswith("private/files/"):
+            frappe.throw(_(
+                "Media file '{0}' is private — Interakt cannot fetch it. "
+                "Re-upload it as a public file."
+            ).format(path))
+        return f"{frappe.utils.get_url().rstrip('/')}/{path.lstrip('/')}"
+
     def _interakt_payload(self, data):
         """Translate the Meta-shaped payload built upstream into Interakt's
         `/v1/public/message/` contract.
@@ -426,9 +420,16 @@ class WhatsAppMessage(Document):
                             body["fileName"] = p["document"].get("filename") or "document.pdf"
             elif component.get("type") == "button":
                 index = component.get("index", "0")
-                body.setdefault("buttonValues", {})[index] = [
-                    p.get("text") or p.get("payload") or "" for p in parameters
-                ]
+                sub_type = component.get("sub_type")
+                values = [p.get("text") or p.get("payload") or "" for p in parameters]
+                if sub_type == "url":
+                    # Dynamic-URL CTA buttons take values; nothing else does.
+                    body.setdefault("buttonValues", {})[index] = values
+                elif sub_type == "quick_reply":
+                    # Quick-reply payloads go in buttonPayload (Haptik bot flows),
+                    # never buttonValues.
+                    body.setdefault("buttonPayload", {})[index] = values
+                # mpm and other sub_types have no Interakt equivalent — drop.
 
         return {
             "countryCode": f"+{to[:-10]}" if len(to) > 10 else "+91",
